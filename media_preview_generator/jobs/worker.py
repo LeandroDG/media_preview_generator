@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
+from fractions import Fraction
 from typing import Any, Optional, cast
 
 from loguru import logger
@@ -1360,6 +1361,10 @@ class WorkerPool:
         self._node_revision: int | None = None
         # Node id -> the monotonic time its hold ends at the latest.
         self._suspect_nodes: dict[str, float] = {}
+        # Breaks ties between devices with the same share of their workers busy: ``group_resource`` -> the claim count when it
+        # last got a file.
+        self._device_last_claim: dict[str, int] = {}
+        self._claims = 0
         self.add_workers("GPU", gpu_workers)
         self.add_workers("CPU", cpu_workers)
         # The "Created fresh worker pool" line comes from whoever made it, once its worker groups are applied:
@@ -2224,7 +2229,29 @@ class WorkerPool:
         now = time.monotonic()
         with self._workers_lock:
             # Group order isn't a priority (an upgrade from v4 lists the CPU group first), so an idle GPU always wins.
-            for worker in sorted(self.workers, key=lambda w: w.worker_type != "GPU"):
+            # Within a type, a claim goes to the device (each GPU or CPU of this app and of every node) with the
+            # smallest share of its workers busy, the one that got a file least recently on a tie. Files then spread
+            # over the machines in proportion to their workers instead of filling the first group, and an idle device
+            # always gets one before any device gets a second. When a folder limit caps how many files run at once,
+            # that keeps every machine in the work and gives the ones with more workers more files.
+            if claim:
+                running: dict[str, int] = {}
+                slots: dict[str, int] = {}
+                for w in self.workers:
+                    slots[w.group_resource] = slots.get(w.group_resource, 0) + 1
+                    if w.is_busy:
+                        running[w.group_resource] = running.get(w.group_resource, 0) + 1
+                ordered = sorted(
+                    self.workers,
+                    key=lambda w: (
+                        w.worker_type != "GPU",
+                        Fraction(running.get(w.group_resource, 0), slots[w.group_resource]),
+                        self._device_last_claim.get(w.group_resource, -1),
+                    ),
+                )
+            else:
+                ordered = sorted(self.workers, key=lambda w: w.worker_type != "GPU")
+            for worker in ordered:
                 if cpu_only and worker.worker_type != "CPU":
                     continue
                 node_id = getattr(worker, "node_id", None)
@@ -2237,6 +2264,8 @@ class WorkerPool:
                 if worker.is_available() and self._worker_supports_kind(worker, kind):
                     if claim:
                         worker.is_busy = True
+                        self._claims += 1
+                        self._device_last_claim[worker.group_resource] = self._claims
                     return worker
             return None
 
