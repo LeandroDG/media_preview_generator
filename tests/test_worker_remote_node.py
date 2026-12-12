@@ -221,6 +221,83 @@ class TestPoolExcludesNodes:
         assert self._pool().can_run_outside("previews", {"a"}) is True
 
 
+class TestClaimsSpreadOverDevices:
+    @staticmethod
+    def _gpu(worker_id: int, device: str, node: str | None = None) -> Worker:
+        return Worker(worker_id, "GPU", gpu="nvidia", gpu_device=device, node_id=node, node_name=node)
+
+    def test_claims_spread_over_devices_when_the_first_group_has_free_workers(self):
+        big = [self._gpu(i, "cuda:0", "big") for i in range(3)]
+        small = [self._gpu(10 + i, "/dev/dri/renderD128", "small") for i in range(2)]
+        local = self._gpu(20, "/dev/dri/renderD128")
+        pool = TestPoolExcludesNodes._pool(*big, *small, local)
+
+        claimed = [pool._find_available_worker(claim=True) for _ in range(6)]
+
+        devices = [w.group_resource for w in claimed]
+        assert devices[:3] == [big[0].group_resource, small[0].group_resource, local.group_resource]
+        assert devices[3:5] == [big[0].group_resource, small[0].group_resource]
+        assert devices[5] == big[0].group_resource
+        assert len({id(w) for w in claimed}) == 6
+
+    def test_the_device_with_a_smaller_share_busy_gets_the_next_one_even_if_it_got_one_more_recently(self):
+        fast = [self._gpu(i, "cuda:0", "fast") for i in range(3)]
+        slow = [self._gpu(10 + i, "cuda:0", "slow") for i in range(2)]
+        pool = TestPoolExcludesNodes._pool(*fast, *slow)
+
+        assert pool._find_available_worker(claim=True) is fast[0]
+        assert pool._find_available_worker(claim=True) is slow[0]
+        assert pool._find_available_worker(claim=True) is fast[1]
+        fast[0].is_busy = False
+        fast[1].is_busy = False
+
+        # Fast has none of its workers busy and slow half, so fast gets it although slow's last file is older.
+        assert pool._find_available_worker(claim=True).node_id == "fast"
+
+    def test_eight_files_split_in_proportion_to_each_devices_workers_with_at_least_one_each(self):
+        rtx = [self._gpu(i, "cuda:0", "rtx") for i in range(4)]
+        n95 = [self._gpu(10 + i, "/dev/dri/renderD128", "n95") for i in range(3)]
+        m2 = [self._gpu(20 + i, "videotoolbox", "m2") for i in range(3)]
+        local = self._gpu(30, "/dev/dri/renderD128")
+        pool = TestPoolExcludesNodes._pool(local, *rtx, *n95, *m2)
+
+        claimed = [pool._find_available_worker(claim=True) for _ in range(8)]
+
+        per_device = {}
+        for w in claimed:
+            per_device[w.node_id] = per_device.get(w.node_id, 0) + 1
+        assert per_device == {None: 1, "rtx": 3, "n95": 2, "m2": 2}
+
+    def test_devices_running_the_same_count_take_turns(self):
+        a = self._gpu(0, "cuda:0", "a")
+        b = self._gpu(1, "cuda:0", "b")
+        a2 = self._gpu(2, "cuda:0", "a")
+        pool = TestPoolExcludesNodes._pool(a, a2, b)
+
+        assert pool._find_available_worker(claim=True) is a
+        a.is_busy = False
+
+        # Both run nothing and a comes first in the pool, so only the turn order sends this one to b.
+        assert pool._find_available_worker(claim=True) is b
+
+    def test_an_idle_gpu_still_wins_over_a_cpu_that_was_never_claimed(self):
+        gpu = self._gpu(0, "cuda:0", "a")
+        cpu = Worker(1, "CPU", node_id="b")
+        pool = TestPoolExcludesNodes._pool(cpu, gpu)
+
+        assert pool._find_available_worker(claim=True) is gpu
+
+    def test_a_lookup_without_claim_does_not_move_the_rotation(self):
+        a = self._gpu(0, "cuda:0", "a")
+        b = self._gpu(1, "cuda:0", "b")
+        pool = TestPoolExcludesNodes._pool(a, b)
+
+        assert pool._find_available_worker() is a
+        assert pool._find_available_worker() is a
+        assert pool._find_available_worker(claim=True) is a
+        assert pool._find_available_worker(claim=True) is b
+
+
 class _Registry(NodeRegistry):
     """One view per node: its state and when the registry last heard from it. Ready nodes give full capacity and
     others none, unless :attr:`capacities` says otherwise; :attr:`gpus` lists a node's GPUs."""
