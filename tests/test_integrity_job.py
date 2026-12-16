@@ -80,6 +80,7 @@ def config_dir(tmp_path, monkeypatch):
         ("[null @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer", False),
         ("[nvdec] [error] damaged frame 12", True),
         ("[nvdec] [info] av1", False),
+        ("[null @ 0x1] [error] frame=  123", False),
         ("  File nvdec.py, line 3, in main", False),
         ("[mpeg4 @ 0x1] [error] No support for codec mpeg4 profile 15.", False),
         ("[mpeg4 @ 0x1] [error] Failed setup for format vaapi: hwaccel initialisation returned error.", False),
@@ -182,16 +183,19 @@ def test_a_gpu_that_gives_up_leaves_the_file_to_the_cpu(monkeypatch, on_gpu, by_
     assert (result["errors"], result["returncode"], result["device"]) == (errors, 0, "cpu")
 
 
-def test_a_gpu_that_hangs_leaves_the_file_to_the_cpu(monkeypatch):
+@pytest.mark.parametrize("seen", [0, 7])
+def test_a_gpu_that_hangs_leaves_the_file_to_the_cpu(monkeypatch, seen):
     def run(args, *rest):
         if args == ["gpu"]:
-            raise decode.DecodeStalled("stopped")
+            raise decode.DecodeStalled("stopped", _decoded(errors=seen, driver_errors=seen))
         return _decoded()
 
     _runs(monkeypatch)
     monkeypatch.setattr(decode, "_run", run)
 
-    assert decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="INTEL", gpu_device_path="/dev/dri/x")["device"] == "cpu"
+    result = decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="INTEL", gpu_device_path="/dev/dri/x")
+
+    assert (result["device"], result["errors"]) == ("cpu", seen)
 
 
 def test_ffmpeg_stopped_with_the_container_is_not_blamed_on_the_file(monkeypatch):

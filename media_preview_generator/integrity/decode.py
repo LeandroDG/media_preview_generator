@@ -42,6 +42,8 @@ _HARMLESS = re.compile(
     r"|hwaccel initiali[sz]ation|does not support (the )?(requested )?(profile|format)",
     re.IGNORECASE,
 )
+# A progress report that landed between the two halves of a log line.
+_PROGRESS = re.compile(r"\] frame=\s*\d+$")
 # A GPU driver's own report on a frame.
 _DRIVER = re.compile(r"\[(nvdec|vacheck)\] \[error\]")
 # The share, or a demuxer that calls the end of a cut file by the same name.
@@ -54,6 +56,8 @@ def is_damage(line: str) -> bool:
     """Whether a line of FFmpeg's log (``-v repeat+level+warning``) says the file's data is wrong."""
     if "[warning]" in line:
         return _CORRUPT.search(line) is not None
+    if _PROGRESS.search(line):
+        return False
     return _SERIOUS.search(line) is not None and _HARMLESS.search(line) is None
 
 
@@ -66,7 +70,11 @@ class DecodeCancelled(DecodeError):
 
 
 class DecodeStalled(DecodeError):
-    """FFmpeg stopped advancing."""
+    """FFmpeg stopped advancing; ``seen`` is what it had reported until then."""
+
+    def __init__(self, message: str, seen: dict) -> None:
+        super().__init__(message)
+        self.seen = seen
 
 
 class _Watch:
@@ -84,6 +92,19 @@ class _Watch:
         self.lines: list[str] = []
         self.tail: collections.deque[str] = collections.deque(maxlen=KEPT_LINES)
         self._on_progress = on_progress
+
+    def found(self) -> dict:
+        """The evidence so far, as ``decode_file`` returns it."""
+        return {
+            "errors": self.errors,
+            "driver_errors": self.driver_errors,
+            "io_errors": self.io_errors,
+            "first_error_s": self.first_error_s,
+            "last_error_s": self.last_error_s,
+            "lines": list(self.lines),
+            "last_line": self.tail[-1] if self.tail else "",
+            "seconds": round(self.seconds, 1),
+        }
 
     def read_progress(self, stream) -> None:
         for raw in iter(stream.readline, b""):
@@ -195,7 +216,7 @@ def _run(
                 if now != reached:
                     moved_at, reached = freeze.clock(), now
                 elif freeze.clock() - moved_at > STALL_S:
-                    raise DecodeStalled(f"FFmpeg stopped making progress on {name}") from None
+                    raise DecodeStalled(f"FFmpeg stopped making progress on {name}", watch.found()) from None
     except BaseException:
         if os.name == "posix":
             # The GPU helper has an FFmpeg of its own, in the same session.
@@ -210,17 +231,7 @@ def _run(
             stream.close()
     if cancel_check and cancel_check():
         raise DecodeCancelled(f"Check of {name} cancelled")
-    return {
-        "returncode": proc.returncode,
-        "errors": watch.errors,
-        "driver_errors": watch.driver_errors,
-        "io_errors": watch.io_errors,
-        "first_error_s": watch.first_error_s,
-        "last_error_s": watch.last_error_s,
-        "lines": watch.lines,
-        "last_line": watch.tail[-1] if watch.tail else "",
-        "seconds": round(watch.seconds, 1),
-    }
+    return {"returncode": proc.returncode, **watch.found()}
 
 
 def _still_readable(path: str) -> None:
@@ -275,7 +286,8 @@ def decode_file(
             if seen["returncode"] == 0 and not seen["io_errors"]:
                 return {**seen, "device": str(gpu).lower()}
             logger.debug("File check of {} goes to the CPU: the GPU ended with {}", path, seen["returncode"])
-        except DecodeStalled:
+        except DecodeStalled as exc:
+            seen = exc.seen
             logger.debug("File check of {} goes to the CPU: the GPU stopped", path)
     for _attempt in range(2):
         result = _run(command(ffmpeg, path), None, path, freeze, cancel_check, on_progress, nice_level)
