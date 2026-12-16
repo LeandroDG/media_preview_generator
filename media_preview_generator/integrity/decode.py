@@ -46,7 +46,7 @@ _HARMLESS = re.compile(
 # A progress report that landed between the two halves of a log line.
 _PROGRESS = re.compile(r"\] frame=\s*\d+$")
 # A GPU driver's own report on a frame.
-_DRIVER = re.compile(r"\[(nvdec|vacheck)\] \[error\]")
+_DRIVER = re.compile(r"\[(nvdec|vacheck)\] \[error\]|\[error\] hardware accelerator failed to decode picture")
 # The share, or a demuxer that calls the end of a cut file by the same name.
 _IO = re.compile(r"Input/output error|Stale file handle|Connection timed out|Host is down", re.IGNORECASE)
 # The one warning that means a wrong picture: the decoder hid the damage and went on without an error.
@@ -302,7 +302,9 @@ def decode_file(
         raise DecodeError(f"FFmpeg was stopped while checking {name}")
     if result["returncode"] in NOT_STARTED and not result["seconds"]:
         raise DecodeError(f"Couldn't start FFmpeg for {name}: {result['last_line'] or ffmpeg}")
-    if seen["driver_errors"] > result["errors"]:
+    # Apple's decoder refuses every frame of a video it can't play at all.
+    reported = seen["driver_errors"] if gpu != "APPLE" or seen.get("seconds") else 0
+    if reported > result["errors"]:
         # What the GPU had already reported stands: the CPU passes over some of it in silence. Without a report on a
         # frame, the GPU only failed to start.
         found = ("errors", "driver_errors", "first_error_s", "last_error_s", "lines", "last_line")

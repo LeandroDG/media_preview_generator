@@ -80,6 +80,7 @@ def config_dir(tmp_path, monkeypatch):
         ("[null @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer", False),
         ("[nvdec] [error] damaged frame 12", True),
         ("[nvdec] [info] av1", False),
+        ("[vacheck] the driver failed: 0x1", False),
         ("[null @ 0x1] [error] frame=  123", False),
         ("  File nvdec.py, line 3, in main", False),
         ("[hevc @ 0x1] [error] hardware accelerator failed to decode picture", True),
@@ -188,6 +189,14 @@ def test_a_gpu_that_gives_up_leaves_the_file_to_the_cpu(monkeypatch, on_gpu, by_
     result = decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="INTEL", gpu_device_path="/dev/dri/renderD128")
 
     assert (result["errors"], result["returncode"], result["device"]) == (errors, 0, "cpu")
+
+
+@pytest.mark.parametrize(("seconds", "errors"), [(900.0, 300), (0.0, 0)])
+def test_an_apple_gpu_that_plays_nothing_of_a_file_says_nothing_about_it(monkeypatch, seconds, errors):
+    gave_up = _decoded(errors=300, driver_errors=300, returncode=69, seconds=seconds)
+    _runs(monkeypatch, gave_up, _decoded())
+
+    assert decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="APPLE", gpu_device_path="videotoolbox")["errors"] == errors
 
 
 @pytest.mark.parametrize("seen", [0, 7])

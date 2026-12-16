@@ -4,14 +4,15 @@
  * frame to memory, which keeps a CPU core busy for nothing. This waits for every frame a few frames after it was sent,
  * so the GPU never runs dry and the frames stay on it.
  *
- * FFmpeg ends the whole decode at the first damaged frame; this writes a line for it and lets FFmpeg go on. Every other
- * status reaches FFmpeg as it is.
+ * FFmpeg ends the whole decode at the first damaged frame; this writes a line for it and lets FFmpeg go on. Any other
+ * failure says nothing about the file: it ends FFmpeg, and the file goes to the CPU.
  *
  * One decode per process and one thread sending frames, as in the check's FFmpeg.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #define DECODING_ERROR 0x17 /* VA_STATUS_ERROR_DECODING_ERROR */
 #define BEHIND 4
@@ -33,7 +34,10 @@ static void wait_for_oldest(void *display) {
     unsigned int surface = sent[0];
     count--;
     for (int i = 0; i < count; i++) sent[i] = sent[i + 1];
-    wait_for(display, surface);
+    int status = wait_for(display, surface);
+    if (!status) return;
+    fprintf(stderr, "[vacheck] the driver failed: 0x%x\n", status);
+    _exit(1);
 }
 
 int vaSyncSurface(void *display, unsigned int surface) { return wait_for(display, surface); }
