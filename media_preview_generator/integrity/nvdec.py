@@ -142,8 +142,8 @@ class _Status(ctypes.Structure):
     _fields_ = [("status", _int), ("reserved1", _uint * 31), ("reserved2", _ptr * 8)]
 
 
-# Out of memory, no device, a lost or destroyed context, not permitted, unknown: the GPU's trouble, not the file's.
-DRIVER_TROUBLE = frozenset((2, 3, 4, 46, 100, 101, 201, 709, 800, 999))
+# Out of memory, no device, a lost context, broken memory, not permitted, unknown: the GPU's trouble, not the file's.
+DRIVER_TROUBLE = frozenset((2, 3, 4, 46, 100, 101, 201, 214, 304, 400, 709, 800, 801, 999))
 
 
 class Unsupported(Exception):
