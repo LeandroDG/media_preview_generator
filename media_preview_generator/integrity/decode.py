@@ -3,7 +3,8 @@
 A read of the bytes (``scan``) finds data that never arrived, which a decoder can pass over in silence; only decoding
 finds data that is there but wrong. A GPU notices more damage than FFmpeg's own decoders, HEVC above all, but FFmpeg
 doesn't pass on what it noticed: ``nvdec`` asks an NVIDIA driver after every frame, and a preloaded library
-(``docker/vacheck``) writes down what an Intel driver reports. What neither can decode goes to the CPU.
+(``docker/vacheck``) writes down what an Intel driver reports. Apple's decoder refuses a damaged frame, and every frame
+after it until the next keyframe, which FFmpeg does report. What none of them can decode goes to the CPU.
 """
 
 from __future__ import annotations
@@ -137,16 +138,14 @@ class _Watch:
             self.tail.append(line[:300])
 
 
-def command(ffmpeg: str, path: str, device: str | None = None) -> list[str]:
+def command(ffmpeg: str, path: str, hwaccel: tuple[str, ...] = ()) -> list[str]:
     """The FFmpeg command: the first real video track and every audio track, decoded and thrown away.
 
     Args:
         ffmpeg: The FFmpeg to run.
         path: The video.
-        device: The Intel GPU's render node; None decodes on the CPU. Frames come back to memory, since the driver
-            reports on a frame only when it is fetched.
+        hwaccel: The FFmpeg options that decode on a GPU and leave the frames there; none decodes on the CPU.
     """
-    hw = ("-hwaccel", "vaapi", "-hwaccel_device", device) if device else ()
     return [
         *(
             ffmpeg,
@@ -159,7 +158,7 @@ def command(ffmpeg: str, path: str, device: str | None = None) -> list[str]:
             "-stats_period",
             "1",
         ),
-        *hw,
+        *hwaccel,
         *("-err_detect:a", "crccheck"),
         *("-i", path, "-map", "0:V:0?", "-map", "0:a?", "-fps_mode", "passthrough", "-f", "null", "-"),
     ]
@@ -171,7 +170,10 @@ def gpu_command(ffmpeg: str, path: str, gpu: str | None, device: str | None) -> 
         index = (device or "").partition("cuda:")[2] or "0"
         return [sys.executable, "-I", os.path.join(os.path.dirname(__file__), "nvdec.py"), ffmpeg, path, index], None
     if gpu == "INTEL" and device and device.startswith("/dev/dri/") and os.path.exists(VACHECK):
-        return command(ffmpeg, path, device), {**os.environ, "LD_PRELOAD": VACHECK}
+        hwaccel = ("-hwaccel", "vaapi", "-hwaccel_device", device, "-hwaccel_output_format", "vaapi")
+        return command(ffmpeg, path, hwaccel), {**os.environ, "LD_PRELOAD": VACHECK}
+    if gpu == "APPLE":
+        return command(ffmpeg, path, ("-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld")), None
     return None
 
 
@@ -270,7 +272,8 @@ def decode_file(
 
     Returns:
         ``errors`` (how many the decoders reported), ``first_error_s``/``last_error_s``, ``lines`` (the first few),
-        ``last_line``, ``seconds`` decoded, ``returncode`` and ``device`` (``nvidia``, ``intel`` or ``cpu``).
+        ``last_line``, ``seconds`` decoded, ``returncode`` and ``device`` (``nvidia``, ``intel``, ``apple`` or
+        ``cpu``).
 
     Raises:
         DecodeCancelled: The job was cancelled.
