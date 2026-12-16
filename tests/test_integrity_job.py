@@ -80,6 +80,7 @@ def config_dir(tmp_path, monkeypatch):
         ("[null @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer", False),
         ("[nvdec] [error] damaged frame 12", True),
         ("[nvdec] [info] av1", False),
+        ("[in#0 @ 0x56] [error] Referenced QT chapter track not found", False),
         ("[vacheck] the driver failed: 0x1", False),
         ("[null @ 0x1] [error] frame=  123", False),
         ("  File nvdec.py, line 3, in main", False),

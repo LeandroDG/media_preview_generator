@@ -36,11 +36,11 @@ NOT_STARTED = (126, 127)
 # FFmpeg ended by a signal it caught: the container is stopping.
 INTERRUPTED = 255
 _SERIOUS = re.compile(r"\[(error|fatal|panic)\]")
-# Odd timestamps on the muxer side, and a GPU that can't take the codec, after which FFmpeg decodes on the CPU. Nothing
-# is wrong with the picture or the sound.
+# Odd timestamps on the muxer side, an MP4 that names a chapter track it doesn't have, and a GPU that can't take the
+# codec, after which FFmpeg decodes on the CPU. Nothing is wrong with the picture or the sound.
 _HARMLESS = re.compile(
     r"non.monoton|Application provided invalid|Timestamps are unset|No support for codec|Failed setup for format"
-    r"|hwaccel initiali[sz]ation|does not support (the )?(requested )?(profile|format)",
+    r"|Referenced QT chapter track not found|hwaccel initiali[sz]ation|does not support (the )?(requested )?(profile|format)",
     re.IGNORECASE,
 )
 # A progress report that landed between the two halves of a log line.
