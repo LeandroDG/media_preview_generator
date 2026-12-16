@@ -21,6 +21,7 @@ Install and setup steps are in [Getting Started](getting-started.md). Task walkt
 - [Intro & Credits](#intro--credits)
 - [Plex loudness](#plex-loudness)
 - [Plex voice activity](#plex-voice-activity)
+- [File check](#file-check)
 - [Path mappings](#path-mappings)
 - [REST API](#rest-api)
 - [WebSocket events](#websocket-events)
@@ -155,7 +156,7 @@ own worker count and allowed job types.
 | `resource` | `cpu` or `gpu`. |
 | `device` | GPU device identifier for a GPU member. `null` for CPU. |
 | `count` | Integer 1-64. Remove the member to use zero. |
-| `job_types` | At least one of `previews`, `intro_credits`, `loudness`, `voice`. GPU members can't take `loudness` or `voice`. |
+| `job_types` | At least one of `previews`, `intro_credits`, `loudness`, `voice`, `integrity` (file check). GPU members can't take `loudness` or `voice`. |
 | `node` | The `id` of a [node](#nodes) whose CPU or GPU runs this member's workers. Leave it out for this app's own devices. One member per device on each machine. |
 
 Limits:
@@ -280,7 +281,8 @@ row per folder with **Add folder**.
 |---|---|---|
 | `read_limits` | `[]` (no limit) | One row per folder. |
 | `read_limits[].path` | | Absolute folder path as this app sees the file, before a node's path mapping. Covers the folder and everything under it, on a folder boundary: `/media/usb` covers `/media/usb/film.mkv`, not `/media/usb2/film.mkv`. `//`, `.`, `..` and a trailing slash are read as text, so `/media/usb/` and `/media//usb` are the same folder. Symlinks aren't followed. |
-| `read_limits[].max_files` | | Files under `path` processed at once, a whole number of 1 or more, counted over every job (previews, Intro & Credits, loudness analysis, voice activity) and every worker, this app's and the nodes'. |
+| `read_limits[].max_files` | | Files under `path` processed at once, a whole number of 1 or more, counted over every job (previews, Intro & Credits, loudness analysis, voice activity, file checks) and every worker, this app's and the nodes'. |
+| `read_limits[].job_type` | every type | Limits one job type only: `previews`, `intro_credits`, `loudness`, `voice` or `integrity`. Only files of that type count towards `max_files` and wait. Set it in `settings.json` or through the API. The row shows it in Settings. |
 
 While a folder has `max_files` files in progress, a free worker takes a file from another folder, or waits. Held files
 stay Pending and start as soon as one of the folder's files finishes, fails or is cancelled. Only files being read
@@ -1024,6 +1026,33 @@ File outcomes:
 
 ---
 
+## File check
+
+What it does and where the results are: [File check](guides.md#file-check). Jobs have `kind` `integrity`. Results are kept
+in `integrity.db` in the config folder.
+
+### File check file outcomes
+
+| Outcome | Meaning |
+|---|---|
+| `integrity_ok` | No problems found. |
+| `integrity_up_to_date` | Checked earlier without problems, and the file hasn't changed. |
+| `integrity_problems` | Data is missing, or the video has many errors. The reason says what and where. |
+| `integrity_suspect` | A few decoding errors, or a gap that can be harmless. |
+| `integrity_changed` | The file changed during the check. |
+| `skipped_file_not_found` | The file isn't on disk. |
+| `skipped_source_gone` | The file isn't on disk because a newer file replaced it, or an import webhook said it was deleted. |
+| `failed` | The check couldn't run (the reason says why). Nothing is recorded about the file. |
+
+### File check endpoints
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/integrity/files` | Results, most recently checked first. Query: `show` (`problems`, the default, `suspect` or `all`), `q` (text in the path), `offset`, `limit` (1-500, default 100). Returns `total`, `summary` (`files`, `played`, `problems`, `suspect`) and `files`, each with a `file` and a `video` result (`state`, `label`, `reason`). |
+| `POST` | `/api/integrity/jobs` | Start a job. Body as for `POST /api/voice/jobs`, with `again` (check files that already have a result too) in place of `redo_older`. `sort_by` defaults to `newest`. With no `libraries` or `file_paths`, every movie and TV library. `201` with the job. |
+
+---
+
 ## Path mappings
 
 > [!IMPORTANT]
@@ -1447,7 +1476,7 @@ Optional query parameters:
 | `per_page` | Default `50`, maximum `200`. |
 | `status` | `active`, `running`, `pending`, `completed`, `failed`, `cancelled`, `paused` or `chapter_warnings`. Omit or use `all` for every status. Anything else returns `400`. See the notes below. |
 | `q` | Case-insensitive search of job, library, source and server labels. |
-| `kind` | `previews`, `intro_credits`, `loudness` or `voice`. Anything else returns `400`. |
+| `kind` | `previews`, `intro_credits`, `loudness`, `voice` or `integrity`. Anything else returns `400`. |
 | `server_id` | Jobs that started on, publish to, or touch libraries of that server. |
 | `library_server_id` and `library_id` | An exact server and library pair. Send both or neither. |
 | `include_retry_attempts` | `1` includes the hidden per-attempt retry jobs. |
@@ -1624,7 +1653,7 @@ Recently added scan:
 | `priority` omitted on `PUT` | An existing pin is kept. |
 | `priority: null` on `PUT` | The pin is cleared. |
 
-`config.job_kinds` is a non-empty list of `"previews"`, `"intro_credits"`, `"loudness"` and `"voice"` (returned in that order). Every
+`config.job_kinds` is a non-empty list of `"previews"`, `"intro_credits"`, `"loudness"`, `"voice"` and `"integrity"` (returned in that order). Every
 kind listed runs each time the schedule starts. An unknown kind or an empty list returns `400`. When it is omitted, a
 `recently_added` schedule runs all four kinds and any other schedule runs `["previews"]`.
 

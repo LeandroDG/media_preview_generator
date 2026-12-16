@@ -12,29 +12,33 @@ import copy
 import posixpath
 import threading
 import unicodedata
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
 
+from ..job_kinds import JOB_KINDS
+
 
 @dataclass(frozen=True)
 class ReadLimit:
-    """At most ``max_files`` files under ``path`` are processed at once.
+    """At most ``max_files`` files under ``path`` are processed at once, or that many of one job type's.
 
     Attributes:
         path: An absolute folder path as this app sees it (before a node's path mapping), normalized by
             :func:`normalize_path`.
         max_files: How many files under it may be processed at once, at least 1.
+        job_type: The only job kind it counts and holds back; None: every kind.
     """
 
     path: str
     max_files: int
+    job_type: str | None = None
 
 
 def parse_read_limit(row: Any) -> ReadLimit:
-    """One stored row, ``{"path": "/folder", "max_files": N}``, as a limit.
+    """One stored row, ``{"path": "/folder", "max_files": N}`` with an optional ``job_type``, as a limit.
 
     Args:
         row: The row as stored or posted.
@@ -60,7 +64,10 @@ def parse_read_limit(row: Any) -> ReadLimit:
         raise ValueError(f"{path.strip()}: the number of files must be a whole number, 1 or more") from None
     if max_files < 1:
         raise ValueError(f"{path.strip()}: the number of files must be 1 or more")
-    return ReadLimit(normalize_path(path.strip()), max_files)
+    job_type = row.get("job_type") or None
+    if job_type is not None and job_type not in JOB_KINDS:
+        raise ValueError(f"{path.strip()}: the job type must be one of {', '.join(JOB_KINDS)}")
+    return ReadLimit(normalize_path(path.strip()), max_files, job_type)
 
 
 def parse_read_limits(raw: Any) -> tuple[ReadLimit, ...]:
@@ -106,7 +113,10 @@ def validate_read_limits(raw: Any) -> list[dict[str, Any]]:
             limit = parse_read_limit(row)
         except ValueError as exc:
             raise ValueError(f"row {number}: {exc}") from None
-        cleaned.append({"path": row["path"].strip(), "max_files": limit.max_files})
+        kept: dict[str, Any] = {"path": row["path"].strip(), "max_files": limit.max_files}
+        if limit.job_type:
+            kept["job_type"] = limit.job_type
+        cleaned.append(kept)
     return cleaned
 
 
@@ -169,7 +179,12 @@ def _under(path: str, folder: str) -> bool:
 
 
 def full_folders(
-    limits: Iterable[ReadLimit], workers: Iterable[Any], frozen_jobs: Collection[str] = ()
+    limits: Iterable[ReadLimit],
+    workers: Iterable[Any],
+    frozen_jobs: Collection[str] = (),
+    *,
+    kind: str | None = None,
+    job_kinds: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """The folders that already have their ``max_files`` files being read.
 
@@ -182,19 +197,25 @@ def full_folders(
         workers: Every worker (``Worker``: ``is_busy``, ``current_task``, ``current_job_id``), this app's and the
             nodes'. A file on a node counts by its app-side path.
         frozen_jobs: The jobs whose running files are frozen.
+        kind: The job kind asking for a file: a limit on another kind doesn't hold it back.
+        job_kinds: Each running job's kind, for limits that count one kind only.
 
     Returns:
         The full folders' paths; empty when there is no limit or none is full.
     """
-    limits = tuple(limits)
+    limits = tuple(limit for limit in limits if limit.job_type in (None, kind))
     if not limits:
         return ()
     reading = [
-        _normalized(str(worker.current_task))
+        (_normalized(str(worker.current_task)), (job_kinds or {}).get(worker.current_job_id))
         for worker in workers
         if worker.is_busy and worker.current_task and worker.current_job_id not in frozen_jobs
     ]
-    return tuple(limit.path for limit in limits if sum(_under(path, limit.path) for path in reading) >= limit.max_files)
+    return tuple(
+        limit.path
+        for limit in limits
+        if sum(_under(path, limit.path) for path, of in reading if limit.job_type in (None, of)) >= limit.max_files
+    )
 
 
 def is_held(path: str, full: Collection[str]) -> bool:

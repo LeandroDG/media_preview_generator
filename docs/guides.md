@@ -52,7 +52,7 @@ The version you're running shows under the app's name in the top bar. A dot besi
 the version for the release notes.
 
 The top bar has **Dashboard**, **Servers**, **Automation**, **Settings** and **Tools**. **Tools** opens the Inspector and
-also holds **Library Health**, **Logs**, **Webhook activity** and **Run setup again**. On a phone, tap an entry in the
+also holds **Library Health**, **File check**, **Logs**, **Webhook activity** and **Run setup again**. On a phone, tap an entry in the
 menu to list what's inside.
 
 ### Dashboard
@@ -258,8 +258,8 @@ graph, one lane per device. **Apply group changes** saves all edits at once and 
 Settings session changed the groups first, applying shows a conflict instead of overwriting. Discard and reload before
 editing again.
 
-A CPU device can run **Video previews**, **Intro & Credits**, **Plex loudness** and **Plex voice activity**. GPU devices can
-run previews and Intro & Credits. Loudness and voice activity need CPU workers, so a GPU-only installation does video but
+A CPU device can run **Video previews**, **Intro & Credits**, **Plex loudness**, **Plex voice activity** and **File
+check**. GPU devices can run previews, Intro & Credits and file checks. Loudness and voice activity need CPU workers, so a GPU-only installation does video but
 those wait until you add a CPU device. Chapter thumbnails stay part of Previews. A GPU video job can still use CPU stages or CPU fallback. Set FFmpeg
 threads per GPU worker under **Processing options → GPU device tuning**.
 
@@ -534,6 +534,28 @@ Two notices can appear here and in the bell at the top of every page:
   to re-read the file first.
   Jobs this app does itself for the server, such as voice activity detection when voice activity is on, are recommended
   as **Never**.
+
+### File check
+
+**Tools → File check** lists the videos in your movie and TV libraries that have missing data or don't play through.
+Checking only reads your files.
+
+Select **Check new files** to check every file without a result, newest first. The job has Low priority, so other jobs
+go before it. **Check again** on a row checks that file from the start. A file that changed since its last check counts as
+new.
+
+Each file has two results:
+
+- **File**: whether all its data is there. **Missing data** means empty stretches inside the file, as an unfinished
+  download leaves. **Cut short** means it ends too early. **Unreadable** means the disk couldn't read part of it.
+- **Video**: whether the picture and the sound decode from start to end, and where the errors are. **A few errors** can
+  be a short glitch on screen, or nothing you would notice.
+
+NVIDIA and Intel GPUs check the picture frame by frame. Everything else is checked on the CPU, which can miss a small
+glitch in an HEVC video.
+
+A check reads whole files. To keep a slow disk free for playback, add a
+[folder limit](reference.md#files-processed-at-once-from-one-folder) for file checks only.
 
 ### Reverse proxy
 

@@ -1185,11 +1185,22 @@ function markDirty() {
     }
 }
 
+const JOB_TYPE_NAMES = {
+    previews: 'previews', intro_credits: 'Intro & Credits', loudness: 'loudness analysis', voice: 'voice activity', integrity: 'file checks',
+};
+
 function addReadLimitRow(row) {
     const el = document.getElementById('readLimitRowTpl').content.firstElementChild.cloneNode(true);
     if (row) {
         el.querySelector('.read-limit-path').value = row.path ?? '';
         el.querySelector('.read-limit-max').value = row.max_files ?? '';
+        if (row.job_type) {
+            el.dataset.jobType = row.job_type;
+            const only = document.createElement('span');
+            only.className = 'badge text-bg-dark';
+            only.textContent = `Only ${JOB_TYPE_NAMES[row.job_type] || row.job_type}`;
+            el.querySelector('.read-limit-remove').before(only);
+        }
     }
     el.querySelector('.read-limit-remove').addEventListener('click', () => { el.remove(); queueReadLimitsSave(); });
     document.getElementById('readLimitRows').appendChild(el);
@@ -1224,7 +1235,9 @@ function collectReadLimits() {
         el.querySelector('.read-limit-path').classList.toggle('is-invalid', problem !== '' && !path.startsWith('/'));
         el.querySelector('.read-limit-max').classList.toggle('is-invalid', problem !== '' && path.startsWith('/'));
         if (problem) complete = false;
-        else if (!empty) rows.push({ path, max_files: parseInt(maxFiles, 10) });
+        else if (!empty) {
+            rows.push({ path, max_files: parseInt(maxFiles, 10), ...(el.dataset.jobType && { job_type: el.dataset.jobType }) });
+        }
     });
     return complete ? rows : null;
 }

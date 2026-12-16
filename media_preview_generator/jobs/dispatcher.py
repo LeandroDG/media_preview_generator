@@ -1491,7 +1491,10 @@ class JobDispatcher:
         """
         pool = self.worker_pool
         requirements = tracker.needed if idle else tracker.requirements
-        full = full_folders(self._read_limits, pool.workers, frozen_jobs) if self._read_limits else ()
+        full: tuple[str, ...] = ()
+        if self._read_limits:
+            job_kinds = {job_id: other.kind for job_id, other in self._trackers.items()}
+            full = full_folders(self._read_limits, pool.workers, frozen_jobs, kind=tracker.kind, job_kinds=job_kinds)
         if not (tracker.excluded_nodes or tracker.dropped_on or tracker.gpus_refused or requirements or full):
             worker = pool._find_available_worker(claim=True, kind=tracker.kind)
             if worker is None:

@@ -160,7 +160,7 @@ def normalize_schedule_config(config: dict | None) -> dict:
     Raises:
         ValueError: ``job_kinds`` is empty, not a list, or names an unknown kind.
     """
-    from ..job_kinds import JOB_KIND_INTRO_CREDITS, JOB_KIND_PREVIEWS, JOB_KINDS
+    from ..job_kinds import JOB_KIND_INTEGRITY, JOB_KIND_INTRO_CREDITS, JOB_KIND_PREVIEWS, JOB_KINDS
 
     result = dict(config or {})
     result.pop("reconcile", None)
@@ -176,7 +176,7 @@ def normalize_schedule_config(config: dict | None) -> dict:
     elif job_type == "intro_credits":
         result["job_kinds"] = [JOB_KIND_INTRO_CREDITS]
     elif job_type == "recently_added":
-        result["job_kinds"] = list(JOB_KINDS)
+        result["job_kinds"] = [kind for kind in JOB_KINDS if kind != JOB_KIND_INTEGRITY]
     else:
         result["job_kinds"] = [JOB_KIND_PREVIEWS]
     result["job_type"] = "recently_added" if job_type == "recently_added" else "full_library"
@@ -767,6 +767,38 @@ def _start_scheduled_loudness_job(
     )
 
 
+def _start_scheduled_integrity_job(
+    schedule_id: str,
+    library_ids: list[str],
+    library_name: str,
+    priority: int | str | None,
+    server_id: str | None,
+    scan_filters: dict | None = None,
+    pairs: list[dict] | None = None,
+    sort_by: str | None = None,
+) -> bool:
+    """Create the file check job for a schedule tick (``_start_scheduled_audio_job``)."""
+
+    def load():
+        from ..integrity.job import INTEGRITY_KIND, create_integrity_job
+
+        return INTEGRITY_KIND, create_integrity_job
+
+    return _start_scheduled_audio_job(
+        load,
+        "integrity",
+        "file check",
+        schedule_id,
+        library_ids,
+        library_name,
+        priority,
+        server_id,
+        scan_filters,
+        pairs,
+        sort_by,
+    )
+
+
 def _start_scheduled_voice_job(
     schedule_id: str,
     library_ids: list[str],
@@ -903,7 +935,13 @@ def execute_scheduled_job(
     else:
         library_ids = []
 
-    from ..job_kinds import JOB_KIND_INTRO_CREDITS, JOB_KIND_LOUDNESS, JOB_KIND_PREVIEWS, JOB_KIND_VOICE
+    from ..job_kinds import (
+        JOB_KIND_INTEGRITY,
+        JOB_KIND_INTRO_CREDITS,
+        JOB_KIND_LOUDNESS,
+        JOB_KIND_PREVIEWS,
+        JOB_KIND_VOICE,
+    )
     from ..scan_filters import pick_filter_config
 
     if is_retired_check_servers_config(config):
@@ -1099,6 +1137,17 @@ def execute_scheduled_job(
                 )
             elif kind == JOB_KIND_VOICE:
                 queued |= _start_scheduled_voice_job(
+                    schedule_id,
+                    library_ids,
+                    library_name,
+                    priority,
+                    server_id,
+                    scan_filters,
+                    pairs=pairs,
+                    sort_by=cfg.get("sort_by"),
+                )
+            elif kind == JOB_KIND_INTEGRITY:
+                queued |= _start_scheduled_integrity_job(
                     schedule_id,
                     library_ids,
                     library_name,
