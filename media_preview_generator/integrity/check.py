@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 
@@ -120,5 +121,6 @@ def check_file(
         on_progress=lambda seconds: report(seconds, detail["duration"]),
         nice_level=nice_level,
     )
-    state, reason = classify_video(decoded, detail["duration"])
+    length = detail["duration"]
+    state, reason = classify_video(decoded, length if math.isfinite(length) else 0.0)
     return {"detail": detail, "video": {**decoded, "state": state, "reason": reason}}

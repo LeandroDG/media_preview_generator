@@ -71,7 +71,7 @@ def verdict(detail: dict, video: dict) -> ItemOutcome:
     if detail["state"] in FILE_TEXT:
         notes.append(f"{FILE_TEXT[detail['state']]}: {detail['reason']}")
     if video.get("reason"):
-        notes.append(f"Video: {video['reason']}")
+        notes.append(f"Playback: {video['reason']}")
     if detail["state"] in (DAMAGED, TRUNCATED, READ_ERROR) or video["state"] == ERRORS:
         key = PROBLEMS
     elif detail["state"] == SUSPECT or video["state"] == FEW_ERRORS:
@@ -127,6 +127,7 @@ def process_item(
             logger.warning("File check progress callback failed: {}", exc)
 
     try:
+        before = os.stat(path)
         detail = None if ctx.again else _saved(path)[0]
         if detail is not None and detail["state"] == READ_ERROR:
             detail = None
@@ -143,8 +144,10 @@ def process_item(
             on_progress=on_progress,
         )
         info = os.stat(path)
-        if (info.st_size, info.st_mtime_ns) != (result["detail"]["size"], result["detail"]["mtime_ns"]):
+        if (info.st_size, info.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
             raise FileChanged(path)
+        # A node's mount can round the time differently, and the next job looks the result up by this one.
+        result["detail"].update(size=info.st_size, mtime_ns=info.st_mtime_ns)
     except FileChanged:
         write_line(titled(title, "The file changed during the check"))
         return ItemOutcome(CHANGED, "The file changed during the check")
