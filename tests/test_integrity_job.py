@@ -26,6 +26,8 @@ from tests.markers.conftest import api_headers, app, client  # noqa: F401 - fixt
 def _decoded(**over) -> dict:
     return {
         "errors": 0,
+        "driver_errors": 0,
+        "io_errors": 0,
         "first_error_s": None,
         "last_error_s": None,
         "lines": [],
@@ -76,6 +78,11 @@ def config_dir(tmp_path, monkeypatch):
         ("[hevc @ 0x1] [error] Could not find ref with POC 3", True),
         ("[matroska,webm @ 0x1] [warning] Could not find codec parameters for stream 4", False),
         ("[null @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer", False),
+        ("[nvdec] [error] damaged frame 12", True),
+        ("[nvdec] [info] av1", False),
+        ("  File nvdec.py, line 3, in main", False),
+        ("[mpeg4 @ 0x1] [error] No support for codec mpeg4 profile 15.", False),
+        ("[mpeg4 @ 0x1] [error] Failed setup for format vaapi: hwaccel initialisation returned error.", False),
     ],
 )
 def test_which_log_lines_mean_damage(line, damage):
@@ -163,12 +170,56 @@ def test_a_finished_gpu_decode_is_the_result(monkeypatch):
     assert (result["errors"], result["device"], len(started)) == (3, "nvidia", 1)
 
 
-@pytest.mark.parametrize(("on_gpu", "on_cpu", "errors"), [(5, 2, 5), (1, 400, 400)])
-def test_a_gpu_that_gives_up_leaves_the_file_to_the_cpu(monkeypatch, on_gpu, on_cpu, errors):
-    _runs(monkeypatch, _decoded(errors=on_gpu, returncode=3), _decoded(errors=on_cpu))
+@pytest.mark.parametrize(
+    ("on_gpu", "by_driver", "on_cpu", "errors"),
+    [(5, 5, 2, 5), (1, 1, 400, 400), (4, 0, 0, 0)],
+    ids=["the driver saw more", "the CPU saw more", "the GPU only failed to start"],
+)
+def test_a_gpu_that_gives_up_leaves_the_file_to_the_cpu(monkeypatch, on_gpu, by_driver, on_cpu, errors):
+    _runs(monkeypatch, _decoded(errors=on_gpu, driver_errors=by_driver, returncode=3), _decoded(errors=on_cpu))
     result = decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="INTEL", gpu_device_path="/dev/dri/renderD128")
 
     assert (result["errors"], result["returncode"], result["device"]) == (errors, 0, "cpu")
+
+
+def test_a_gpu_that_hangs_leaves_the_file_to_the_cpu(monkeypatch):
+    def run(args, *rest):
+        if args == ["gpu"]:
+            raise decode.DecodeStalled("stopped")
+        return _decoded()
+
+    _runs(monkeypatch)
+    monkeypatch.setattr(decode, "_run", run)
+
+    assert decode.decode_file("/ffmpeg", "/m/Film.mkv", gpu="INTEL", gpu_device_path="/dev/dri/x")["device"] == "cpu"
+
+
+def test_ffmpeg_stopped_with_the_container_is_not_blamed_on_the_file(monkeypatch):
+    _runs(monkeypatch, _decoded(returncode=255))
+
+    with pytest.raises(decode.DecodeError):
+        decode.decode_file("/ffmpeg", "/m/Film.mkv")
+
+
+def test_a_share_that_drops_for_a_moment_is_not_damage(monkeypatch, video):
+    _runs(monkeypatch, _decoded(errors=1, io_errors=1), _decoded())
+
+    assert decode.decode_file("/ffmpeg", video)["errors"] == 0
+
+
+def test_a_share_that_stays_down_is_not_damage(monkeypatch, tmp_path):
+    _runs(monkeypatch, _decoded(errors=1, io_errors=1))
+
+    with pytest.raises(decode.DecodeError):
+        decode.decode_file("/ffmpeg", str(tmp_path / "gone.mkv"))
+
+
+def test_the_gpu_helper_reports_its_time_on_stderr(monkeypatch):
+    _fake_ffmpeg(monkeypatch, "import sys; print('out_time_us=90000000', file=sys.stderr)")
+
+    result = decode.decode_file("/ffmpeg", "/media/Film.mkv")
+
+    assert (result["seconds"], result["errors"]) == (90.0, 0)
 
 
 def test_the_codec_is_the_first_real_video_track():
@@ -397,6 +448,18 @@ def test_a_file_replaced_while_it_was_decoded_saves_nothing(config_dir, video, m
 
     assert job.process_item(_item(video), ctx=job.IntegrityContext("/ffmpeg")).outcome_key == job.CHANGED
     assert job._saved(video) == (None, None)
+
+
+def test_a_node_that_rounds_the_files_time_still_counts(config_dir, video, monkeypatch):
+    def fake(ffmpeg, path, **kwargs):
+        detail = _detail(path)
+        detail["mtime_ns"] -= 57
+        return {"detail": detail, "video": {"state": PLAYS, "reason": ""}}
+
+    monkeypatch.setattr(job, "check_file", fake)
+
+    assert job.process_item(_item(video), ctx=job.IntegrityContext("/ffmpeg")).outcome_key == job.OK_KEY
+    assert job._saved(video)[0] is not None
 
 
 def test_the_kind_runs_on_gpu_workers():

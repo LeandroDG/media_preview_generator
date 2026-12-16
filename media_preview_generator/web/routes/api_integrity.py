@@ -80,7 +80,7 @@ def list_integrity_files():
     if limit is None:
         return jsonify({"error": "limit must be an integer"}), 400
     with IntegrityStore(_db_path()) as store:
-        total, rows = store.page(show, query, offset, max(1, min(limit, _MAX_LIMIT)))
+        total, rows = store.page(show, query, min(offset, 10**9), max(1, min(limit, _MAX_LIMIT)))
         summary = store.summary()
     return jsonify({"total": total, "summary": summary, "files": [_row(row) for row in rows]})
 

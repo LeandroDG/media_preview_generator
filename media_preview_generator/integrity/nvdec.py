@@ -142,6 +142,10 @@ class _Status(ctypes.Structure):
     _fields_ = [("status", _int), ("reserved1", _uint * 31), ("reserved2", _ptr * 8)]
 
 
+# Out of memory, no device, a lost or destroyed context, not permitted, unknown: the GPU's trouble, not the file's.
+DRIVER_TROUBLE = frozenset((2, 3, 4, 46, 100, 101, 201, 709, 800, 999))
+
+
 class Unsupported(Exception):
     """This GPU or driver can't decode the video."""
 
@@ -161,13 +165,13 @@ def _checked(result: int, what: str) -> None:
 class Decoder:
     """One video's decode: give it the stream in pieces, read ``frames`` and what was reported."""
 
-    def __init__(self, codec: str, gpu_index: int, on_damage, on_frames) -> None:
+    def __init__(self, codec: str, gpu_index: int, on_damage) -> None:
         self.frames = 0
-        self.fps = 0.0
         self.problem = ""
         self._size = (0, 0, 0)
+        self._surfaces = 0
         self._decoder = _ptr()
-        self._on_damage, self._on_frames = on_damage, on_frames
+        self._on_damage = on_damage
         cuda = _load("nvcuda.dll", "libcuda.so.1")
         self._nv = nv = _load("nvcuvid.dll", "libnvcuvid.so.1")
         nv.cuvidDecodePicture.argtypes = [_ptr, _ptr]
@@ -194,9 +198,11 @@ class Decoder:
             if size != self._size:
                 self.problem = "the picture size changes"
                 return 0
+            if surfaces > self._surfaces:
+                self.problem = "the video needs more reference frames later on"
+                return 0
             return surfaces
-        self._size = size
-        self.fps = fmt.rate_num / fmt.rate_den if fmt.rate_num and fmt.rate_den else 0.0
+        self._size, self._surfaces = size, surfaces
         info = _CreateInfo(
             width=fmt.coded_width,
             height=fmt.coded_height,
@@ -220,8 +226,12 @@ class Decoder:
         return surfaces
 
     def _picture(self, _user, picture) -> int:
-        if self._decoder and self._nv.cuvidDecodePicture(self._decoder, picture):
-            self._on_damage(self.frames)
+        result = self._nv.cuvidDecodePicture(self._decoder, picture) if self._decoder else 0
+        if result in DRIVER_TROUBLE:
+            self.problem = f"cuvidDecodePicture failed ({result})"
+            return 0
+        if result:
+            self._on_damage()
         return 1
 
     def _show(self, _user, pointer) -> int:
@@ -241,9 +251,8 @@ class Decoder:
             self.problem = f"cuvidGetDecodeStatus failed ({result})"
             return 0
         if status.status in BAD:
-            self._on_damage(self.frames)
+            self._on_damage()
         self.frames += 1
-        self._on_frames(self.frames)
         return 1
 
     def feed(self, data: bytes) -> None:
@@ -254,9 +263,10 @@ class Decoder:
         """
         buffer = ctypes.create_string_buffer(data, len(data) or 1)
         packet = _Packet(flags=0 if data else 1, size=len(data), payload=ctypes.cast(buffer, _ptr))
-        self._nv.cuvidParseVideoData(self._parser, ctypes.byref(packet))
+        result = self._nv.cuvidParseVideoData(self._parser, ctypes.byref(packet))
         if self.problem:
             raise Unsupported(self.problem)
+        _checked(result, "cuvidParseVideoData")
 
     def close(self) -> None:
         """Free the parser and the decoder."""
@@ -275,9 +285,21 @@ def video_codec(listing: str) -> str:
 
 
 def split_command(ffmpeg: str, path: str, codec: str) -> list[str]:
-    """The FFmpeg that hands over the video as it is and decodes the audio."""
+    """The FFmpeg that hands over the video as it is and decodes the audio. Its progress goes out on stderr."""
     return [
-        *(ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-v", "repeat+level+warning", "-err_detect:a", "crccheck"),
+        *(
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-progress",
+            "pipe:2",
+            "-stats_period",
+            "1",
+            "-v",
+            "repeat+level+warning",
+            "-err_detect:a",
+            "crccheck",
+        ),
         *("-i", path, "-map", "0:V:0", "-c", "copy", "-bsf:v", f"{codec}_mp4toannexb", "-f", codec, "pipe:1"),
         *("-map", "0:a?", "-f", "null", "-"),
     ]
@@ -292,23 +314,13 @@ def main(ffmpeg: str, path: str, gpu_index: int) -> int:
     if codec not in CODECS:
         print(f"[nvdec] [info] {codec or 'no video'}", file=sys.stderr)
         return UNSUPPORTED
-    said = [0.0]
 
-    def seconds(frames: int) -> float:
-        return frames / decoder.fps if decoder.fps else 0.0
-
-    def on_damage(frames: int) -> None:
-        print(f"out_time_us={int(seconds(frames) * 1e6)}", flush=True)
-        print(f"[nvdec] [error] damaged frame at {seconds(frames):.1f}", file=sys.stderr, flush=True)
-
-    def on_frames(frames: int) -> None:
-        if time.monotonic() - said[0] >= 1:
-            said[0] = time.monotonic()
-            print(f"out_time_us={int(seconds(frames) * 1e6)}", flush=True)
+    def on_damage() -> None:
+        print(f"[nvdec] [error] damaged frame {decoder.frames}", file=sys.stderr, flush=True)
 
     proc = None
     try:
-        decoder = Decoder(codec, gpu_index, on_damage, on_frames)
+        decoder = Decoder(codec, gpu_index, on_damage)
         proc = subprocess.Popen(split_command(ffmpeg, path, codec), stdout=subprocess.PIPE)
         assert proc.stdout is not None
         while True:
@@ -316,7 +328,6 @@ def main(ffmpeg: str, path: str, gpu_index: int) -> int:
             decoder.feed(data)
             if not data:
                 break
-        print(f"out_time_us={int(seconds(decoder.frames) * 1e6)}", flush=True)
         decoder.close()
         return UNSUPPORTED if not decoder.frames else proc.wait()
     except Unsupported as exc:
