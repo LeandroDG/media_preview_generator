@@ -7,6 +7,9 @@
  * FFmpeg ends the whole decode at the first damaged frame; this writes a line for it and lets FFmpeg go on. Any other
  * failure says nothing about the file: it ends FFmpeg, and the file goes to the CPU.
  *
+ * It also tells FFmpeg that the GPU plays only H.264 and HEVC, so FFmpeg decodes the rest on the CPU: the driver reports
+ * damage in healthy WMV files.
+ *
  * One decode per process and one thread sending frames, as in the check's FFmpeg.
  */
 #define _GNU_SOURCE
@@ -38,6 +41,23 @@ static void wait_for_oldest(void *display) {
     if (!status) return;
     fprintf(stderr, "[vacheck] the driver failed: 0x%x\n", status);
     _exit(1);
+}
+
+static int is_checked(int profile) { /* the VAProfile numbers of H.264 and HEVC in va.h */
+    return (profile >= 5 && profile <= 7) || profile == 13 || profile == 36 || profile == 17 || profile == 18 ||
+           (profile >= 23 && profile <= 31) || profile == 34;
+}
+
+int vaQueryConfigProfiles(void *display, int *profiles, int *found) {
+    static int (*real)(void *, int *, int *);
+    if (!real) real = (int (*)(void *, int *, int *))dlsym(RTLD_NEXT, "vaQueryConfigProfiles");
+    int status = real(display, profiles, found);
+    if (status) return status;
+    int kept = 0;
+    for (int i = 0; i < *found; i++)
+        if (is_checked(profiles[i])) profiles[kept++] = profiles[i];
+    *found = kept;
+    return 0;
 }
 
 int vaSyncSurface(void *display, unsigned int surface) { return wait_for(display, surface); }
