@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 
 from ..markers.freeze import Freeze
+from ..markers.probe import ProbeError, ffprobe_path_for, probe_media
 from .decode import DecodeCancelled, decode_file
 from .scan import DAMAGED, READ_ERROR, TRUNCATED, scan_file
 
@@ -28,6 +29,27 @@ def clock(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{rest:02d}" if hours else f"{minutes}:{rest:02d}"
 
 
+def _falls_short(seconds: float, duration: float) -> bool:
+    return duration - seconds > SHORT_MIN_S and seconds < duration * SHORT_SHARE
+
+
+def _length(ffmpeg: str, path: str, declared: float, played: float) -> float:
+    """The length to judge playback against, 0 when unknown.
+
+    A subtitle track can stretch what the container declares far past the picture and the sound, so a file that seems
+    to end early is measured by those.
+    """
+    if not math.isfinite(declared):
+        return 0.0
+    if _falls_short(played, declared):
+        try:
+            measured = probe_media(path, ffprobe=ffprobe_path_for(ffmpeg)).duration_ms
+        except ProbeError:
+            return declared
+        return min(declared, measured / 1000) if measured else declared
+    return declared
+
+
 def classify_video(decoded: dict, duration: float) -> tuple[str, str]:
     """Return ``(state, reason)`` from what decoding the file reported.
 
@@ -45,7 +67,7 @@ def classify_video(decoded: dict, duration: float) -> tuple[str, str]:
         return (ERRORS if errors >= MANY_ERRORS else FEW_ERRORS), text
     if decoded["returncode"]:
         return ERRORS, f"playback stops at {clock(seconds)}"
-    if duration - seconds > SHORT_MIN_S and seconds < duration * SHORT_SHARE:
+    if _falls_short(seconds, duration):
         return ERRORS, f"playback ends at {clock(seconds)} of {clock(duration)}"
     return PLAYS, ""
 
@@ -121,6 +143,5 @@ def check_file(
         on_progress=lambda seconds: report(seconds, detail["duration"]),
         nice_level=nice_level,
     )
-    length = detail["duration"]
-    state, reason = classify_video(decoded, length if math.isfinite(length) else 0.0)
+    state, reason = classify_video(decoded, _length(ffmpeg, path, detail["duration"], decoded["seconds"]))
     return {"detail": detail, "video": {**decoded, "state": state, "reason": reason}}
