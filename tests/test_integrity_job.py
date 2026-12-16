@@ -300,6 +300,20 @@ def test_a_file_is_read_then_decoded_in_one_visit(video, monkeypatch):
     assert (result["detail"]["state"], result["video"]["state"]) == (OK, PLAYS)
 
 
+@pytest.mark.parametrize(
+    ("measured_ms", "state"),
+    [(2_400_000, PLAYS), (7_200_000, ERRORS), (None, ERRORS)],
+    ids=["subtitles", "cut", "unknown"],
+)
+def test_a_length_stretched_by_subtitles_is_not_a_cut(video, monkeypatch, measured_ms, state):
+    monkeypatch.setattr(check_module, "decode_file", lambda *a, **kw: _decoded(seconds=2399.0))
+    monkeypatch.setattr(check_module, "probe_media", lambda *a, **kw: SimpleNamespace(duration_ms=measured_ms))
+
+    result = check_module.check_file("/ffmpeg", video, detail={**_detail(video), "duration": 7200.0})
+
+    assert result["video"]["state"] == state
+
+
 def test_a_file_already_read_is_only_decoded(video, monkeypatch):
     monkeypatch.setattr(check_module, "scan_file", lambda *a, **kw: pytest.fail("read again"))
     monkeypatch.setattr(check_module, "decode_file", lambda *a, **kw: _decoded())
