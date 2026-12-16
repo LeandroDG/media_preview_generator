@@ -82,6 +82,8 @@ def config_dir(tmp_path, monkeypatch):
         ("[nvdec] [info] av1", False),
         ("[null @ 0x1] [error] frame=  123", False),
         ("  File nvdec.py, line 3, in main", False),
+        ("[hevc @ 0x1] [error] hardware accelerator failed to decode picture", True),
+        ("[hevc @ 0x1] [warning] vt decoder cb: output image buffer is null: -17694, reconfig 0", False),
         ("[mpeg4 @ 0x1] [error] No support for codec mpeg4 profile 15.", False),
         ("[mpeg4 @ 0x1] [error] Failed setup for format vaapi: hwaccel initialisation returned error.", False),
     ],
@@ -134,7 +136,7 @@ def test_a_cancelled_decode_stops(monkeypatch):
         ("INTEL", "/dev/dri/renderD128", True, "vaapi"),
         ("INTEL", "/dev/dri/renderD128", False, None),
         ("AMD", "/dev/dri/renderD128", True, None),
-        ("APPLE", None, True, None),
+        ("APPLE", "videotoolbox", False, "videotoolbox"),
         (None, None, True, None),
     ],
 )
@@ -150,9 +152,14 @@ def test_which_gpus_can_check_a_file(tmp_path, monkeypatch, gpu, device, lib, ki
     elif kind == "nvdec":
         assert found[0][-3:] == ["/ffmpeg", "/m/Film.mkv", "1"]
         assert found[1] is None
+    elif kind == "videotoolbox":
+        assert found[0][found[0].index("-hwaccel") + 1] == "videotoolbox"
+        assert found[0][found[0].index("-hwaccel_output_format") + 1] == "videotoolbox_vld"
+        assert found[1] is None
     else:
         assert found[0][found[0].index("-hwaccel_device") + 1] == device
-        assert "-hwaccel_output_format" not in found[0]
+        # Frames that came back to memory would keep a CPU core busy copying them.
+        assert found[0][found[0].index("-hwaccel_output_format") + 1] == "vaapi"
         assert found[1]["LD_PRELOAD"] == str(library)
 
 

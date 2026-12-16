@@ -1,19 +1,69 @@
 /* Preloaded into the FFmpeg of a file check on an Intel GPU (media_preview_generator/integrity/decode.py).
  *
- * The driver reports a damaged frame when the frame is waited for. FFmpeg ends the whole decode at the first one; this
- * writes a line for it and lets FFmpeg go on. Every other status reaches FFmpeg as it is.
+ * The driver reports a damaged frame only to whoever waits for that frame, and FFmpeg waits only when it copies the
+ * frame to memory, which keeps a CPU core busy for nothing. This waits for every frame a few frames after it was sent,
+ * so the GPU never runs dry and the frames stay on it.
+ *
+ * FFmpeg ends the whole decode at the first damaged frame; this writes a line for it and lets FFmpeg go on. Every other
+ * status reaches FFmpeg as it is.
+ *
+ * One decode per process and one thread sending frames, as in the check's FFmpeg.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
 
 #define DECODING_ERROR 0x17 /* VA_STATUS_ERROR_DECODING_ERROR */
+#define BEHIND 4
 
-int vaSyncSurface(void *display, unsigned int surface) {
+static unsigned int sending;
+static unsigned int sent[BEHIND]; /* oldest first */
+static int count;
+
+static int wait_for(void *display, unsigned int surface) {
     static int (*real)(void *, unsigned int);
     if (!real) real = (int (*)(void *, unsigned int))dlsym(RTLD_NEXT, "vaSyncSurface");
     int status = real(display, surface);
     if (status != DECODING_ERROR) return status;
     fputs("[vacheck] [error] damaged frame\n", stderr);
     return 0;
+}
+
+static void wait_for_oldest(void *display) {
+    unsigned int surface = sent[0];
+    count--;
+    for (int i = 0; i < count; i++) sent[i] = sent[i + 1];
+    wait_for(display, surface);
+}
+
+int vaSyncSurface(void *display, unsigned int surface) { return wait_for(display, surface); }
+
+int vaBeginPicture(void *display, unsigned int context, unsigned int surface) {
+    static int (*real)(void *, unsigned int, unsigned int);
+    if (!real) real = (int (*)(void *, unsigned int, unsigned int))dlsym(RTLD_NEXT, "vaBeginPicture");
+    /* A surface used again forgets what happened to its last frame. */
+    for (int i = 0; i < count; i++)
+        if (sent[i] == surface) {
+            for (int left = i + 1; left > 0; left--) wait_for_oldest(display);
+            break;
+        }
+    sending = surface;
+    return real(display, context, surface);
+}
+
+int vaEndPicture(void *display, unsigned int context) {
+    static int (*real)(void *, unsigned int);
+    if (!real) real = (int (*)(void *, unsigned int))dlsym(RTLD_NEXT, "vaEndPicture");
+    int status = real(display, context);
+    if (status) return status;
+    if (count == BEHIND) wait_for_oldest(display);
+    sent[count++] = sending;
+    return 0;
+}
+
+int vaDestroyContext(void *display, unsigned int context) {
+    static int (*real)(void *, unsigned int);
+    if (!real) real = (int (*)(void *, unsigned int))dlsym(RTLD_NEXT, "vaDestroyContext");
+    while (count) wait_for_oldest(display);
+    return real(display, context);
 }
