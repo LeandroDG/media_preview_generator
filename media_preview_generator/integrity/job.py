@@ -1,0 +1,220 @@
+"""The file check job kind: which files still need a check (check stage), checking them (workers), and the job runner.
+
+It runs on the shared job runner of ``audio_jobs.runner`` (``AudioJobKind``), as voice activity does, but asks no
+server's database anything: results live in this app's own ``integrity.db``.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from loguru import logger
+
+from ..audio_jobs.kind import FAILED, FILE_NOT_FOUND, SOURCE_GONE, AudioJobKind
+from ..audio_jobs.runner import audio_handlers, create_kind_job, run_kind_job, start_kind_job_async
+from ..job_kinds import JOB_KIND_INTEGRITY, ItemOutcome, KindHandlers
+from ..loudness.settings import DEFAULT_KINDS
+from ..markers.job_log import display_name, titled, write_line
+from ..nodes import remote_ops
+from ..nodes.executor import current_placement
+from ..processing.types import ProcessableItem
+from ..servers.base import Library, ServerConfig
+from .check import ERRORS, FEW_ERRORS, check_file
+from .decode import DecodeError
+from .scan import DAMAGED, READ_ERROR, SUSPECT, TRUNCATED, FileChanged
+from .store import IntegrityStore
+
+LABEL = "File check"
+OK_KEY = "integrity_ok"
+UP_TO_DATE = "integrity_up_to_date"
+PROBLEMS = "integrity_problems"
+SUSPECT_KEY = "integrity_suspect"
+CHANGED = "integrity_changed"
+# The shared runner asks every kind for these two; a file check never gives them.
+_NOT_IN_LIBRARY = "integrity_not_in_library"
+_SKIPPED = "integrity_skipped"
+OUTCOME_KEYS = (OK_KEY, UP_TO_DATE, PROBLEMS, SUSPECT_KEY, CHANGED, FILE_NOT_FOUND, SOURCE_GONE, FAILED)
+
+FILE_TEXT = {
+    DAMAGED: "Missing data",
+    TRUNCATED: "Cut short",
+    READ_ERROR: "Unreadable",
+    SUSPECT: "Possibly missing data",
+}
+
+
+def db_path() -> str:
+    """Where the results live: ``<CONFIG_DIR>/integrity.db``."""
+    return os.path.join(os.environ.get("CONFIG_DIR", "/config"), "integrity.db")
+
+
+@dataclass
+class IntegrityContext:
+    """What every item of one file check job shares."""
+
+    ffmpeg: str
+    freeze_check: Callable[[], bool] | None = None
+    # Check again even the files that already have a result.
+    again: bool = False
+
+
+def _make_context(*, ffmpeg: str, freeze_check: Any, redo_older: bool, **_unused: Any) -> IntegrityContext:
+    return IntegrityContext(ffmpeg=ffmpeg, freeze_check=freeze_check, again=redo_older)
+
+
+def verdict(detail: dict, video: dict) -> ItemOutcome:
+    """The file's outcome on the job from both results."""
+    notes = []
+    if detail["state"] in FILE_TEXT:
+        notes.append(f"{FILE_TEXT[detail['state']]}: {detail['reason']}")
+    if video.get("reason"):
+        notes.append(f"Video: {video['reason']}")
+    if detail["state"] in (DAMAGED, TRUNCATED, READ_ERROR) or video["state"] == ERRORS:
+        key = PROBLEMS
+    elif detail["state"] == SUSPECT or video["state"] == FEW_ERRORS:
+        key = SUSPECT_KEY
+    else:
+        key = OK_KEY
+    return ItemOutcome(key, "; ".join(notes))
+
+
+def _saved(path: str) -> tuple[dict | None, dict | None]:
+    info = os.stat(path)
+    with IntegrityStore(db_path()) as store:
+        return store.get(path, info.st_size, info.st_mtime_ns)
+
+
+def check_item(item: ProcessableItem, *, ctx: IntegrityContext) -> ItemOutcome | None:
+    """Check stage: settle a file checked earlier as it is now; None sends it to a worker."""
+    path = item.canonical_path
+    try:
+        detail, video = _saved(path)
+    except OSError:
+        write_line(f"{display_name(path)}: not on disk")
+        return ItemOutcome(FILE_NOT_FOUND, "Not on disk")
+    # A place the disk couldn't read may have been a share that dropped, so it is read again.
+    if ctx.again or detail is None or video is None or detail["state"] == READ_ERROR:
+        return None
+    outcome = verdict(detail, video)
+    return ItemOutcome(UP_TO_DATE, "Already checked") if outcome.outcome_key == OK_KEY else outcome
+
+
+def process_item(
+    item: ProcessableItem,
+    *,
+    ctx: IntegrityContext,
+    gpu: str | None = None,
+    gpu_device_path: str | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    pause_check: Callable[[], bool] | None = None,
+    phase_callback: Callable[[str], None] | None = None,
+    progress_callback: Callable[..., None] | None = None,
+    **_ignored: Any,
+) -> ItemOutcome:
+    """Check the file on this worker (or its node) and keep the result."""
+    path = item.canonical_path
+    title = display_name(path)
+
+    def on_progress(percent: float, done: float, total: float) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(percent, done, total, None, None)
+        except Exception as exc:  # a display error must not lose a finished check
+            logger.warning("File check progress callback failed: {}", exc)
+
+    try:
+        detail = None if ctx.again else _saved(path)[0]
+        if detail is not None and detail["state"] == READ_ERROR:
+            detail = None
+        run = remote_ops.integrity_check if current_placement() else check_file
+        result = run(
+            ctx.ffmpeg,
+            path,
+            detail=detail,
+            gpu=gpu,
+            gpu_device_path=gpu_device_path,
+            cancel_check=cancel_check,
+            pause_check=ctx.freeze_check or pause_check,
+            phase_callback=phase_callback,
+            on_progress=on_progress,
+        )
+        info = os.stat(path)
+        if (info.st_size, info.st_mtime_ns) != (result["detail"]["size"], result["detail"]["mtime_ns"]):
+            raise FileChanged(path)
+    except FileChanged:
+        write_line(titled(title, "The file changed during the check"))
+        return ItemOutcome(CHANGED, "The file changed during the check")
+    except DecodeError as exc:
+        return ItemOutcome(FAILED, str(exc))
+    except OSError as exc:
+        return ItemOutcome(FAILED, f"Couldn't read {title}: {exc.strerror or exc}")
+    with IntegrityStore(db_path()) as store:
+        store.save(path, result["detail"], result["video"])
+    outcome = verdict(result["detail"], result["video"])
+    write_line(titled(title, outcome.message or "No problems found"))
+    return outcome
+
+
+def kind_handlers(
+    ctx: IntegrityContext,
+    *,
+    active_files_callback: Callable[[str, bool], None] | None = None,
+    completion_ledger: Any = None,
+) -> KindHandlers:
+    """The file check kind's handlers for one job."""
+    return audio_handlers(
+        ctx,
+        check=lambda item, **kwargs: check_item(item, **kwargs),
+        process=lambda item, **kwargs: process_item(item, **kwargs),
+        outcome_keys=OUTCOME_KEYS,
+        check_label="Looking for files to check…",
+        check_worker_label="File check",
+        active_files_callback=active_files_callback,
+        completion_ledger=completion_ledger,
+    )
+
+
+def checked_libraries(server: ServerConfig) -> list[Library]:
+    """The movie and TV libraries of a server, whatever its other features are set to."""
+    return [library for library in server.libraries if library.kind in DEFAULT_KINDS]
+
+
+def run_integrity_job(job_id: str) -> None:
+    """Run or resume one file check job."""
+    run_kind_job(job_id, INTEGRITY_KIND)
+
+
+def start_integrity_job_async(job_id: str, config_overrides: dict | None = None) -> None:
+    """Start the file check job on a daemon thread."""
+    start_kind_job_async(job_id, INTEGRITY_KIND, config_overrides)
+
+
+def create_integrity_job(**kwargs: Any) -> Any:
+    """Create and start a file check job; takes ``create_kind_job``'s arguments (``redo_older`` checks every file
+    again)."""
+    return create_kind_job(INTEGRITY_KIND, **kwargs)
+
+
+INTEGRITY_KIND = AudioJobKind(
+    kind=JOB_KIND_INTEGRITY,
+    label=LABEL,
+    noun="file check",
+    written=OK_KEY,
+    up_to_date=UP_TO_DATE,
+    waiting=CHANGED,
+    not_in_library=_NOT_IN_LIBRARY,
+    skipped=_SKIPPED,
+    enabled=lambda server: True,
+    libraries=lambda server: checked_libraries(server),
+    pick_ffmpeg=lambda configured: configured,
+    make_context=_make_context,
+    check_item=lambda *args, **kwargs: check_item(*args, **kwargs),
+    handlers=lambda *args, **kwargs: kind_handlers(*args, **kwargs),
+    create=lambda *args, **kwargs: create_integrity_job(*args, **kwargs),
+    start=lambda *args, **kwargs: start_integrity_job_async(*args, **kwargs),
+    run=lambda job_id: run_integrity_job(job_id),
+)

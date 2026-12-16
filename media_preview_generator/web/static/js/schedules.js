@@ -472,6 +472,7 @@ const _SCHEDULE_KIND_CHIPS = {
     intro_credits: { icon: 'bi-skip-forward', name: 'Intro &amp; Credits' },
     loudness: { icon: 'bi-soundwave', name: 'Plex loudness' },
     voice: { icon: 'bi-chat-quote', name: 'Plex voice activity' },
+    integrity: { icon: 'bi-file-earmark-check', name: 'File check' },
 };
 
 // 0.25 -> "last 15 minutes", 1 -> "last 1 hour", 72 -> "last 3 days".
