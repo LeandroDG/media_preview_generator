@@ -3475,8 +3475,8 @@ function _patchWorkerCard(col, worker, anyOnNode = false) {
         speed.parentElement.style.display = 'none';
         if (etaWrap) etaWrap.style.display = 'none';
     } else {
-        // An Intro & Credits step names itself beside its own percent: the bar restarts with each step.
-        const stepLabel = isProcessing && worker.job_kind === 'intro_credits' ? (worker.current_phase || '').trim() : '';
+        // These jobs' steps name themselves beside their own percent: the bar restarts with each step.
+        const stepLabel = isProcessing && ['intro_credits', 'integrity'].includes(worker.job_kind) ? (worker.current_phase || '').trim() : '';
         const stepped = !!stepLabel;
         const percentText = stepped ? `${stepLabel} · ${progressPercent.toFixed(0)}%` : `${progressPercent.toFixed(1)}%`;
         const percentTitle = stepped ? percentText : '';

@@ -7,6 +7,8 @@ server's database anything: results live in this app's own ``integrity.db``.
 from __future__ import annotations
 
 import os
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +24,7 @@ from ..nodes import remote_ops
 from ..nodes.executor import current_placement
 from ..processing.types import ProcessableItem
 from ..servers.base import Library, ServerConfig
-from .check import ERRORS, FEW_ERRORS, check_file
+from .check import ERRORS, FEW_ERRORS, PHASE_READ, check_file
 from .decode import DecodeError
 from .scan import DAMAGED, READ_ERROR, SUSPECT, TRUNCATED, FileChanged
 from .store import IntegrityStore
@@ -87,6 +89,45 @@ def _saved(path: str) -> tuple[dict | None, dict | None]:
         return store.get(path, info.st_size, info.st_mtime_ns)
 
 
+class _Pace:
+    """A step's speed and time left, from how far it got in the last while.
+
+    Measured here because neither the file reader nor the NVIDIA decoder reports a speed, and a node sends only
+    how far it is.
+    """
+
+    WINDOW_S = 20.0
+    MIN_S = 2.0
+    # No report for this long is a pause, which says nothing about the speed.
+    GAP_S = 15.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._step = ""
+        self._seen: deque[tuple[float, float]] = deque()
+
+    def step(self, name: str) -> None:
+        """A step began: its units and speed are its own."""
+        if name != self._step:
+            self._step = name
+            self._seen.clear()
+
+    def at(self, done: float, total: float) -> tuple[str, float]:
+        """``(speed, seconds left)`` once ``done`` of ``total`` is reached; "0.0x" while there is nothing to say."""
+        now = self._clock()
+        if self._seen and (now - self._seen[-1][0] > self.GAP_S or done < self._seen[-1][1]):
+            self._seen.clear()
+        self._seen.append((now, done))
+        while now - self._seen[0][0] > self.WINDOW_S and len(self._seen) > 2:
+            self._seen.popleft()
+        elapsed, advanced = now - self._seen[0][0], done - self._seen[0][1]
+        if elapsed < self.MIN_S or advanced <= 0:
+            return "0.0x", 0.0
+        rate = advanced / elapsed
+        speed = f"{rate / 1e6:.0f} MB/s" if self._step == PHASE_READ else f"{rate:.1f}x"
+        return speed, max(0.0, total - done) / rate
+
+
 def check_item(item: ProcessableItem, *, ctx: IntegrityContext) -> ItemOutcome | None:
     """Check stage: settle a file checked earlier as it is now; None sends it to a worker."""
     path = item.canonical_path
@@ -118,11 +159,18 @@ def process_item(
     path = item.canonical_path
     title = display_name(path)
 
+    pace = _Pace()
+
+    def on_phase(name: str) -> None:
+        pace.step(name)
+        if phase_callback is not None:
+            phase_callback(name)
+
     def on_progress(percent: float, done: float, total: float) -> None:
         if progress_callback is None:
             return
         try:
-            progress_callback(percent, done, total, None, None)
+            progress_callback(percent, done, total, *pace.at(done, total))
         except Exception as exc:  # a display error must not lose a finished check
             logger.warning("File check progress callback failed: {}", exc)
 
@@ -140,7 +188,7 @@ def process_item(
             gpu_device_path=gpu_device_path,
             cancel_check=cancel_check,
             pause_check=ctx.freeze_check or pause_check,
-            phase_callback=phase_callback,
+            phase_callback=on_phase,
             on_progress=on_progress,
         )
         info = os.stat(path)

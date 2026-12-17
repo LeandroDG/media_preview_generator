@@ -363,6 +363,69 @@ def test_the_read_reports_how_far_it_is(video):
 # --- the store --------------------------------------------------------------------------------------------------------
 
 
+# --- speed and time left ----------------------------------------------------------------------------------------------
+
+
+def _pace():
+    clock = SimpleNamespace(now=0.0)
+    return job._Pace(lambda: clock.now), clock
+
+
+def test_each_step_has_its_own_speed_and_time_left():
+    pace, clock = _pace()
+    pace.step(check_module.PHASE_READ)
+    assert pace.at(0, 1e9) == ("0.0x", 0.0)
+    clock.now = 4
+    assert pace.at(400e6, 1e9) == ("100 MB/s", 6.0)
+    pace.step(check_module.PHASE_PLAY)
+    assert pace.at(0, 3600) == ("0.0x", 0.0)
+    clock.now = 14
+    assert pace.at(80, 3600) == ("8.0x", 440.0)
+
+
+def test_the_speed_is_the_recent_one():
+    pace, clock = _pace()
+    for second in range(0, 61, 2):
+        clock.now = second
+        speed, _left = pace.at(second * 10 if second <= 30 else 300 + (second - 30) * 2, 3600)
+    assert speed == "2.0x"
+
+
+def test_a_pause_does_not_slow_the_speed():
+    pace, clock = _pace()
+    pace.at(0, 3600)
+    clock.now = 5
+    pace.at(50, 3600)
+    clock.now = 605
+    assert pace.at(50, 3600) == ("0.0x", 0.0)
+    clock.now = 610
+    assert pace.at(100, 3600) == ("10.0x", 350.0)
+
+
+def test_the_worker_is_told_the_speed_and_time_left(video, config_dir, monkeypatch):
+    clock = iter(range(0, 1000, 5))
+    pace = job._Pace(lambda: float(next(clock)))
+    monkeypatch.setattr(job, "_Pace", lambda: pace)
+    phases: list[str] = []
+    seen: list[tuple] = []
+
+    def check(ffmpeg, path, *, phase_callback, on_progress, **kwargs):
+        phase_callback(check_module.PHASE_PLAY)
+        on_progress(0.0, 0.0, 2400.0)
+        on_progress(5.0, 120.0, 2400.0)
+        return {"detail": _detail(path), "video": {**_decoded(), "state": PLAYS, "reason": ""}}
+
+    monkeypatch.setattr(job, "check_file", check)
+    job.process_item(
+        ProcessableItem(canonical_path=video, server_id="plex"),
+        ctx=SimpleNamespace(ffmpeg="/ffmpeg", again=True, freeze_check=None),
+        phase_callback=phases.append,
+        progress_callback=lambda *args: seen.append(args),
+    )
+    assert phases == [check_module.PHASE_PLAY]
+    assert seen[-1] == (5.0, 120.0, 2400.0, "24.0x", 95.0)
+
+
 def test_the_store_keeps_both_results_apart(video, tmp_path):
     detail = _detail(video)
     with IntegrityStore(str(tmp_path / "i.db")) as store:
