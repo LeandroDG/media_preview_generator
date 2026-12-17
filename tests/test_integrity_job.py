@@ -94,6 +94,15 @@ def test_which_log_lines_mean_damage(line, damage):
     assert decode.is_damage(line) is damage
 
 
+@pytest.mark.parametrize(("cores", "threads"), [(None, 2), (4, 2), (12, 4), (32, 8)])
+def test_a_cpu_decode_leaves_cores_to_the_rest(monkeypatch, cores, threads):
+    monkeypatch.setattr(decode.os, "cpu_count", lambda: cores)
+    args = decode.command("ffmpeg", "/film.mkv")
+    assert args[args.index("-threads") + 1] == str(threads)
+    assert args.index("-threads") < args.index("-i")
+    assert "-threads" not in decode.command("ffmpeg", "/film.mkv", ("-hwaccel", "vaapi"))
+
+
 def test_a_cpu_decode_hides_no_repeated_line():
     args = decode.command("/ffmpeg", "/media/Film.mkv")
 

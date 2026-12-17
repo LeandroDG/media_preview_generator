@@ -138,6 +138,14 @@ class _Watch:
             self.tail.append(line[:300])
 
 
+def cpu_threads() -> int:
+    """How many threads a decode on the CPU gets: a third of the cores, so a small server stays usable meanwhile.
+
+    4K AV1 always decodes there: NVIDIA decodes damaged AV1 without a word, so a GPU would pass a broken file.
+    """
+    return min(8, max(2, (os.cpu_count() or 2) // 3))
+
+
 def command(ffmpeg: str, path: str, hwaccel: tuple[str, ...] = ()) -> list[str]:
     """The FFmpeg command: the first real video track and every audio track, decoded and thrown away.
 
@@ -158,7 +166,7 @@ def command(ffmpeg: str, path: str, hwaccel: tuple[str, ...] = ()) -> list[str]:
             "-stats_period",
             "1",
         ),
-        *hwaccel,
+        *(hwaccel or ("-threads", str(cpu_threads()))),
         *("-err_detect:a", "crccheck"),
         *("-i", path, "-map", "0:V:0?", "-map", "0:a?", "-fps_mode", "passthrough", "-f", "null", "-"),
     ]
